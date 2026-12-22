@@ -26,7 +26,7 @@ class FakeSites(ThreadingHTTPServer):
     def __init__(self):
         self.status = {"/ok": 200, "/gone": 404, "/410": 410, "/403": 403,
                        "/429": 429, "/500": 500, "/503": 503,
-                       "/401": 401, "/204": 204}
+                       "/401": 401, "/204": 204, "/407": 407}
         super().__init__(("127.0.0.1", 0), self.Handler)
 
     class Handler(Quiet):
@@ -40,6 +40,8 @@ class FakeSites(ThreadingHTTPServer):
                 return self.redirect("/ok")
             if path == "/loop":
                 return self.redirect("/loop")
+            if path in ("/to-401", "/to-403", "/to-429"):
+                return self.redirect("/" + path[4:])
             if path == "/to-ftp":
                 return self.redirect("ftp://127.0.0.1/file")
             code = self.server.status.get(path, 200)
@@ -65,6 +67,7 @@ class FakeLinkding(ThreadingHTTPServer):
         self.page_size = page_size
         self.bookmarks = {}  # id -> dict
         self.patches = []  # (id, body)
+        self.requests = []  # every request path received
         self.fail_patch = set()
         self.broken_patch = set()
         self.next_host = None
@@ -89,6 +92,7 @@ class FakeLinkding(ThreadingHTTPServer):
             return True
 
         def do_GET(self):
+            self.server.requests.append(self.path)
             if not self._authorized():
                 return
             path, _, query = self.path.partition("?")
@@ -113,6 +117,7 @@ class FakeLinkding(ThreadingHTTPServer):
                              "previous": None, "results": chunk})
 
         def do_PATCH(self):
+            self.server.requests.append(self.path)
             if not self._authorized():
                 return
             bid = int(self.path.strip("/").split("/")[-1])
@@ -235,30 +240,36 @@ class TaggingRules(Base):
             self.ld.add(i, self.sites.url(path), ["t"])
             self.ld.add(10 + i, self.sites.url(path), ["t", "dead"])
             self.ld.add(20 + i, self.sites.url(path), ["t", "bot-blocked"])
+            self.ld.add(30 + i, self.sites.url(path), ["t", "login-wall"])
         os.makedirs(os.path.dirname(self.state_path))
         with open(self.state_path, "w") as handle:
-            json.dump({str(b["id"]): {"url": b["url"], "dead": 2, "blocked": 1}
+            json.dump({str(b["id"]): {"url": b["url"], "dead": 2, "blocked": 1,
+                                      "login": 1}
                        for b in self.ld.bookmarks.values()}, handle)
         code, out, _ = self.run_tool(CHECK_TIMEOUT="0.3")
         self.assertEqual(code, 0)
         self.assertEqual(self.ld.patches, [])
         for b in self.ld.bookmarks.values():
             want = ["t"] + (["dead"] if 10 < b["id"] < 20 else []) + (
-                ["bot-blocked"] if b["id"] > 20 else [])
+                ["bot-blocked"] if 20 < b["id"] < 30 else []) + (
+                ["login-wall"] if b["id"] > 30 else [])
             self.assertEqual(b["tag_names"], want, b["url"])
             entry = self.state()[str(b["id"])]
-            self.assertEqual((entry["dead"], entry["blocked"]), (2, 1), b["url"])
+            self.assertEqual((entry["dead"], entry["blocked"], entry["login"]),
+                             (2, 1, 1), b["url"])
         self.assertTrue(out.strip().endswith(
-            "checked=9 tagged=0 cleared=0 blocked=0 unblocked=0 failing=0 "
-            "inconclusive=9 skipped=0"))
+            "checked=12 dead=+0/-0 blocked=+0/-0 login=+0/-0 failing=0 "
+            "inconclusive=12 skipped=0"))
 
     def test_d_connect_phase_timeout_changes_nothing(self):
         self.ld.add(1, self.sites.url("/ok"), ["t"])
         self.ld.add(2, self.sites.url("/ok"), ["t", "dead"])
         self.ld.add(3, self.sites.url("/ok"), ["t", "bot-blocked"])
+        self.ld.add(4, self.sites.url("/ok"), ["t", "login-wall"])
         os.makedirs(os.path.dirname(self.state_path))
         with open(self.state_path, "w") as handle:
-            json.dump({str(b["id"]): {"url": b["url"], "dead": 2, "blocked": 1}
+            json.dump({str(b["id"]): {"url": b["url"], "dead": 2, "blocked": 1,
+                                      "login": 1}
                        for b in self.ld.bookmarks.values()}, handle)
         exc = ld.urllib.error.URLError(socket.timeout("timed out"))
         with mock.patch.object(ld.LINK_OPENER, "open", side_effect=exc):
@@ -268,15 +279,17 @@ class TaggingRules(Base):
         self.assertEqual(self.tags(1), ["t"])
         self.assertEqual(self.tags(2), ["t", "dead"])
         self.assertEqual(self.tags(3), ["t", "bot-blocked"])
-        for key in "123":
+        self.assertEqual(self.tags(4), ["t", "login-wall"])
+        for key in "1234":
             entry = self.state()[key]
-            self.assertEqual((entry["dead"], entry["blocked"]), (2, 1))
+            self.assertEqual((entry["dead"], entry["blocked"], entry["login"]),
+                             (2, 1, 1))
         self.assertTrue(out.strip().endswith(
-            "checked=3 tagged=0 cleared=0 blocked=0 unblocked=0 failing=0 "
-            "inconclusive=3 skipped=0"))
+            "checked=4 dead=+0/-0 blocked=+0/-0 login=+0/-0 failing=0 "
+            "inconclusive=4 skipped=0"))
 
     def test_i_blocked_tag_at_threshold_and_removed(self):
-        for i, path in enumerate(["/401", "/403", "/429"], start=1):
+        for i, path in enumerate(["/403", "/429"], start=1):
             self.ld.add(i, self.sites.url(path), ["a", "B c"])
         for _ in range(2):
             code, out, _ = self.run_tool()
@@ -284,25 +297,144 @@ class TaggingRules(Base):
         code, out, _ = self.run_tool()
         self.assertEqual(sorted(self.ld.patches, key=lambda p: p[0]),
                          [(i, {"tag_names": ["a", "B c", "bot-blocked"]})
-                          for i in (1, 2, 3)])
-        self.assertIn("tagged 2: %s bot-blocked (403)" % self.sites.url("/403"),
+                          for i in (1, 2)])
+        self.assertIn("tagged 1: %s bot-blocked (403)" % self.sites.url("/403"),
+                      out)
+        self.assertIn("tagged 2: %s bot-blocked (429)" % self.sites.url("/429"),
                       out)
         self.assertTrue(out.strip().endswith(
-            "checked=3 tagged=0 cleared=0 blocked=3 unblocked=0 failing=0 "
+            "checked=2 dead=+0/-0 blocked=+2/-0 login=+0/-0 failing=0 "
             "inconclusive=0 skipped=0"))
         # already tagged: nothing more is sent, and it counts as failing
         code, out, _ = self.run_tool()
-        self.assertEqual(len(self.ld.patches), 3)
-        self.assertIn("blocked=0 unblocked=0 failing=3", out)
-        # first alive run removes it
-        self.sites.status.update({"/401": 200, "/403": 200})
-        self.sites.status["/429"] = 404  # first dead run removes it too
+        self.assertEqual(len(self.ld.patches), 2)
+        self.assertIn("blocked=+0/-0 login=+0/-0 failing=2", out)
+        # first alive run removes it; first dead run removes it too
+        self.sites.status["/403"] = 200
+        self.sites.status["/429"] = 404
         code, out, _ = self.run_tool()
-        for i in (1, 2, 3):
+        for i in (1, 2):
             self.assertEqual(self.tags(i), ["a", "B c"])
-        self.assertIn("unblocked=3", out)
-        self.assertEqual(self.state()["3"], {"url": self.sites.url("/429"),
-                                             "dead": 1, "blocked": 0})
+        self.assertIn("blocked=+0/-2", out)
+        self.assertEqual(self.state()["2"], {"url": self.sites.url("/429"),
+                                             "dead": 1, "blocked": 0,
+                                             "login": 0})
+
+    def test_login_tag_at_threshold_never_blocked_tag(self):
+        self.ld.add(1, self.sites.url("/401"), ["a", "B c"])
+        for _ in range(2):
+            self.run_tool()
+            self.assertEqual(self.ld.patches, [])
+            self.assertEqual(self.tags(1), ["a", "B c"])
+        code, out, _ = self.run_tool()
+        self.assertEqual(self.ld.patches,
+                         [(1, {"tag_names": ["a", "B c", "login-wall"]})])
+        self.assertIn("tagged 1: %s login-wall (401)" % self.sites.url("/401"),
+                      out)
+        self.assertTrue(out.strip().endswith(
+            "checked=1 dead=+0/-0 blocked=+0/-0 login=+1/-0 failing=0 "
+            "inconclusive=0 skipped=0"))
+        self.run_tool()  # already tagged: nothing more, counts as failing
+        self.assertEqual(len(self.ld.patches), 1)
+
+    def test_403_and_429_never_login_tag(self):
+        self.ld.add(1, self.sites.url("/403"), [])
+        self.ld.add(2, self.sites.url("/429"), [])
+        for _ in range(4):
+            self.run_tool()
+        self.assertEqual(self.tags(1), ["bot-blocked"])
+        self.assertEqual(self.tags(2), ["bot-blocked"])
+
+    def test_login_tag_removed_on_first_alive_and_first_dead_run(self):
+        self.ld.add(1, self.sites.url("/ok"), ["x", "login-wall", "y"])
+        self.ld.add(2, self.sites.url("/gone"), ["x", "Login-Wall"])
+        self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "y"])
+        self.assertEqual(self.tags(2), ["x"])
+        self.assertEqual([p[0] for p in self.ld.patches], [1, 2])
+
+    def test_login_tag_then_403_swaps_at_blocked_threshold(self):
+        self.ld.add(1, self.sites.url("/401"), ["x"])
+        for _ in range(3):
+            self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "login-wall"])
+        self.sites.status["/401"] = 403
+        for _ in range(2):
+            self.run_tool()
+            self.assertEqual(self.tags(1), ["x", "login-wall"])
+        self.assertEqual(len(self.ld.patches), 1)
+        code, out, _ = self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "bot-blocked"])
+        self.assertEqual(len(self.ld.patches), 2)
+        self.assertIn("cleared 1: %s login-wall (403)" % self.sites.url("/401"),
+                      out)
+        self.assertIn("tagged 1: %s bot-blocked (403)" % self.sites.url("/401"),
+                      out)
+        self.assertTrue(out.strip().endswith(
+            "checked=1 dead=+0/-0 blocked=+1/-0 login=+0/-1 failing=0 "
+            "inconclusive=0 skipped=0"))
+
+    def test_blocked_tag_then_401_swaps_at_login_threshold(self):
+        self.ld.add(1, self.sites.url("/403"), ["x"])
+        for _ in range(3):
+            self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "bot-blocked"])
+        self.sites.status["/403"] = 401
+        for _ in range(2):
+            self.run_tool()
+            self.assertEqual(self.tags(1), ["x", "bot-blocked"])
+        self.assertEqual(len(self.ld.patches), 1)
+        self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "login-wall"])
+        self.assertEqual(len(self.ld.patches), 2)
+
+    def test_dead_tag_then_401_swaps_at_login_threshold(self):
+        self.ld.add(1, self.sites.url("/gone"), ["x"])
+        for _ in range(3):
+            self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "dead"])
+        self.sites.status["/gone"] = 401
+        for _ in range(2):
+            self.run_tool()
+            self.assertEqual(self.tags(1), ["x", "dead"])
+        self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "login-wall"])
+        self.assertEqual(len(self.ld.patches), 2)
+        self.assertEqual(self.state()["1"]["dead"], 0)
+
+    def test_login_tag_then_dead_loses_it_at_once(self):
+        self.ld.add(1, self.sites.url("/401"), ["x"])
+        for _ in range(3):
+            self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "login-wall"])
+        self.sites.status["/401"] = 404
+        self.run_tool()
+        self.assertEqual(self.tags(1), ["x"])
+        self.run_tool()
+        self.assertEqual(self.tags(1), ["x"])
+        self.run_tool()
+        self.assertEqual(self.tags(1), ["x", "dead"])
+        self.assertEqual(len(self.ld.patches), 3)
+
+    def test_alternating_401_403_never_reaches_a_threshold(self):
+        self.ld.add(1, self.sites.url("/p"), ["x"])
+        for i in range(8):
+            self.sites.status["/p"] = 401 if i % 2 == 0 else 403
+            self.run_tool()
+            self.assertEqual(self.tags(1), ["x"])
+        self.assertEqual(self.ld.patches, [])
+        entry = self.state()["1"]
+        self.assertEqual(entry["blocked"] + entry["login"], 1)
+
+    def test_one_patch_when_three_tags_carried_by_hand(self):
+        self.ld.add(1, self.sites.url("/401"), ["dead", "k", "bot-blocked"])
+        os.makedirs(os.path.dirname(self.state_path))
+        with open(self.state_path, "w") as handle:
+            json.dump({"1": {"url": self.sites.url("/401"), "dead": 0,
+                             "blocked": 0, "login": 2}}, handle)
+        self.run_tool()
+        self.assertEqual(self.ld.patches,
+                         [(1, {"tag_names": ["k", "login-wall"]})])
 
     def test_j_dead_and_blocked_never_both(self):
         self.ld.add(1, self.sites.url("/403"), ["x", "dead", "y"])
@@ -322,34 +454,61 @@ class TaggingRules(Base):
                       out)
         self.assertEqual(self.state()["1"]["dead"], 0)
         self.assertTrue(out.strip().endswith(
-            "checked=2 tagged=1 cleared=1 blocked=1 unblocked=0 failing=0 "
+            "checked=2 dead=+1/-1 blocked=+1/-0 login=+0/-0 failing=0 "
             "inconclusive=0 skipped=0"))
 
     def test_hand_set_tags_without_state(self):
-        self.ld.add(1, self.sites.url("/ok"), ["dead", "bot-blocked", "k"])
-        self.ld.add(2, self.sites.url("/403"), ["dead", "bot-blocked"])
-        self.ld.add(3, self.sites.url("/gone"), ["bot-blocked", "dead"])
+        self.ld.add(1, self.sites.url("/ok"),
+                    ["dead", "bot-blocked", "login-wall", "k"])
+        self.ld.add(2, self.sites.url("/403"),
+                    ["dead", "bot-blocked", "login-wall"])
+        self.ld.add(3, self.sites.url("/gone"),
+                    ["bot-blocked", "dead", "login-wall"])
+        self.ld.add(4, self.sites.url("/401"), ["login-wall", "dead"])
+        self.ld.add(5, self.sites.url("/500"), ["login-wall", "dead"])
         self.run_tool()
         self.assertEqual(self.tags(1), ["k"])
-        self.assertEqual(self.tags(2), ["dead", "bot-blocked"])
+        self.assertEqual(self.tags(2), ["dead", "bot-blocked", "login-wall"])
         self.assertEqual(self.tags(3), ["dead"])
+        self.assertEqual(self.tags(4), ["login-wall", "dead"])
+        self.assertEqual(self.tags(5), ["login-wall", "dead"])
 
-    def test_old_state_shape_ignored(self):
+    def test_old_state_shapes_ignored(self):
         os.makedirs(os.path.dirname(self.state_path))
         self.ld.add(1, self.sites.url("/gone"), [])
+        self.ld.add(2, self.sites.url("/gone"), [])
         with open(self.state_path, "w") as handle:
-            json.dump({"1": {"url": self.sites.url("/gone"), "count": 2}}, handle)
+            json.dump({"1": {"url": self.sites.url("/gone"), "count": 2},
+                       "2": {"url": self.sites.url("/gone"), "dead": 2,
+                             "blocked": 0}}, handle)
         self.run_tool()
         self.assertEqual(self.ld.patches, [])
-        self.assertEqual(self.state()["1"]["dead"], 1)
+        for key in "12":
+            self.assertEqual(self.state()[key]["dead"], 1)
+            self.assertEqual(self.state()[key]["login"], 0)
 
     def test_bad_tag_config_exits_2(self):
+        self.ld.add(1, self.sites.url("/gone"), ["dead"])
+        self.ld.add(2, self.sites.url("/ok"), ["login-wall"])
         for overrides in ({"DEAD_TAG": "Bot-Blocked"}, {"BLOCKED_TAG": "dead"},
                           {"DEAD_TAG": ""}, {"BLOCKED_TAG": "a b"},
-                          {"DEAD_TAG": "x y"}):
+                          {"DEAD_TAG": "x y"}, {"LOGIN_TAG": ""},
+                          {"LOGIN_TAG": "a b"}, {"LOGIN_TAG": "DEAD"},
+                          {"LOGIN_TAG": "Bot-Blocked"},
+                          {"DEAD_TAG": "Login-Wall"},
+                          {"BLOCKED_TAG": "login-wall"}):
             code, out, _ = self.run_tool(**overrides)
             self.assertEqual(code, 2, overrides)
+            self.assertEqual(out, "", overrides)
+        self.assertEqual(self.ld.requests, [])
         self.assertEqual(self.ld.patches, [])
+        self.assertFalse(os.path.exists(self.state_path))
+        self.assertFalse(os.path.exists(os.path.dirname(self.state_path)))
+
+    def test_custom_login_tag(self):
+        self.ld.add(1, self.sites.url("/401"), ["a"])
+        self.run_tool(FAILS_BEFORE_TAG="1", LOGIN_TAG="walled")
+        self.assertEqual(self.tags(1), ["a", "walled"])
 
     def test_custom_blocked_tag(self):
         self.ld.add(1, self.sites.url("/403"), ["a"])
@@ -381,29 +540,48 @@ class TaggingRules(Base):
         self.assertEqual(self.ld.patches, [])
         self.assertFalse(os.path.exists(self.state_path))
         self.assertFalse(os.path.exists(os.path.dirname(self.state_path)))
-        self.assertIn("tagged=1 cleared=1", out)
+        self.assertIn("dead=+1/-1", out)
         self.assertIn("[dry-run]", out)
 
     def test_h_summary_shape(self):
-        self.ld.add(1, self.sites.url("/gone"), [])        # tagged (threshold 1)
+        self.ld.add(1, self.sites.url("/gone"), [])        # dead +1
         self.ld.add(2, self.sites.url("/410"), ["dead"])   # failing: already tagged
-        self.ld.add(3, self.sites.url("/ok"), ["dead"])    # cleared
+        self.ld.add(3, self.sites.url("/ok"), ["dead"])    # dead -1
         self.ld.add(4, self.sites.url("/ok"), [])          # alive, nothing
         self.ld.add(5, self.sites.url("/500"), [])         # inconclusive
         self.ld.add(6, "javascript:void(0)", [])           # skipped
-        self.ld.add(7, self.sites.url("/403"), [])         # blocked
-        self.ld.add(8, self.sites.url("/ok"), ["bot-blocked"])  # unblocked
+        self.ld.add(7, self.sites.url("/403"), [])         # blocked +1
+        self.ld.add(8, self.sites.url("/ok"), ["bot-blocked"])  # blocked -1
         self.ld.add(9, self.sites.url("/429"), ["bot-blocked"])  # failing
+        self.ld.add(10, self.sites.url("/401"), [])        # login +1
+        self.ld.add(11, self.sites.url("/ok"), ["login-wall"])  # login -1
+        self.ld.add(12, self.sites.url("/401"), ["login-wall"])  # failing
+        self.ld.add(13, self.sites.url("/401"), ["dead"])  # login +1, dead -1
+        want = ("checked=12 dead=+1/-2 blocked=+1/-1 login=+2/-1 failing=3 "
+                "inconclusive=1 skipped=1")
         code, out, _ = self.run_tool(FAILS_BEFORE_TAG="1")
+        self.assertEqual(out.strip().splitlines()[-1], want)
+
+    def test_h_summary_shape_dry_run(self):
+        self.ld.add(1, self.sites.url("/gone"), [])
+        self.ld.add(2, self.sites.url("/401"), ["dead"])
+        self.ld.add(3, self.sites.url("/403"), ["login-wall"])
+        self.ld.add(4, self.sites.url("/ok"), ["bot-blocked"])
+        code, out, _ = self.run_tool("--dry-run", FAILS_BEFORE_TAG="1",
+                                     BLOCKED_TAG="b", LOGIN_TAG="l")
+        self.assertEqual(code, 0)
         self.assertEqual(out.strip().splitlines()[-1],
-                         "checked=8 tagged=1 cleared=1 blocked=1 unblocked=1 "
-                         "failing=2 inconclusive=1 skipped=1")
+                         "checked=4 dead=+1/-1 blocked=+1/-0 login=+1/-0 "
+                         "failing=0 inconclusive=0 skipped=0")
+        self.assertEqual(self.ld.patches, [])
+        self.assertIn("[dry-run] tagged 2: %s l (401)" % self.sites.url("/401"),
+                      out)
 
     def test_failing_below_threshold_counted(self):
         self.ld.add(1, self.sites.url("/gone"), [])
         code, out, _ = self.run_tool()
         self.assertTrue(out.strip().endswith(
-            "checked=1 tagged=0 cleared=0 blocked=0 unblocked=0 failing=1 "
+            "checked=1 dead=+0/-0 blocked=+0/-0 login=+0/-0 failing=1 "
             "inconclusive=0 skipped=0"))
 
 
@@ -414,7 +592,9 @@ class LinkClassification(Base):
     def test_statuses(self):
         for path, want in [("/ok", ld.ALIVE), ("/204", ld.ALIVE),
                            ("/gone", ld.DEAD), ("/410", ld.DEAD),
-                           ("/401", ld.BLOCKED), ("/403", ld.BLOCKED),
+                           ("/401", ld.LOGIN), ("/407", ld.INCONCLUSIVE),
+                           ("/to-401", ld.LOGIN), ("/to-403", ld.BLOCKED),
+                           ("/to-429", ld.BLOCKED), ("/403", ld.BLOCKED),
                            ("/429", ld.BLOCKED), ("/500", ld.INCONCLUSIVE),
                            ("/503", ld.INCONCLUSIVE), ("/slow", ld.INCONCLUSIVE),
                            ("/to-gone", ld.DEAD), ("/to-ok", ld.ALIVE),
@@ -474,7 +654,7 @@ class EdgeCases(Base):
             self.ld.add(i, url, ["dead", "k"])
         code, out, _ = self.run_tool(FAILS_BEFORE_TAG="1")
         self.assertEqual(self.ld.patches, [])
-        self.assertIn("checked=0 tagged=0 cleared=0 blocked=0 unblocked=0 "
+        self.assertIn("checked=0 dead=+0/-0 blocked=+0/-0 login=+0/-0 "
                       "failing=0 inconclusive=0 skipped=%d" % len(urls), out)
 
     def test_unparseable_ports_skipped(self):
@@ -483,7 +663,7 @@ class EdgeCases(Base):
             self.ld.add(i, url, ["dead", "k"])
         code, out, _ = self.run_tool(FAILS_BEFORE_TAG="1")
         self.assertEqual(self.ld.patches, [])
-        self.assertIn("checked=0 tagged=0 cleared=0 blocked=0 unblocked=0 "
+        self.assertIn("checked=0 dead=+0/-0 blocked=+0/-0 login=+0/-0 "
                       "failing=0 inconclusive=0 skipped=2", out)
 
     def test_next_url_from_response_never_requested(self):
@@ -550,7 +730,7 @@ class EdgeCases(Base):
         code, out, err = self.run_tool()
         self.assertEqual(code, 0)
         self.assertTrue(out.strip().endswith(
-            "checked=0 tagged=0 cleared=0 blocked=0 unblocked=0 failing=0 "
+            "checked=0 dead=+0/-0 blocked=+0/-0 login=+0/-0 failing=0 "
             "inconclusive=0 skipped=0"))
 
     def test_malformed_listing_is_a_failed_listing(self):
@@ -580,7 +760,7 @@ class EdgeCases(Base):
         self.assertEqual(code, 1)
         self.assertIn("bookmark 1", err)
         self.assertEqual(self.tags(2), ["b", "dead"])
-        self.assertIn("tagged=1 ", out)
+        self.assertIn("dead=+1/-0 ", out)
         self.assertNotIn("1", self.state())
 
     def test_ctrl_c_writes_no_state(self):
@@ -609,6 +789,18 @@ class EdgeCases(Base):
         self.run_tool()
         self.assertEqual(self.ld.patches, [])
         self.assertEqual(self.state()["1"]["dead"], 1)
+
+    def test_url_change_resets_all_three_counts(self):
+        os.makedirs(os.path.dirname(self.state_path))
+        self.ld.add(1, self.sites.url("/401"), ["x"])
+        with open(self.state_path, "w") as handle:
+            json.dump({"1": {"url": self.sites.url("/old"), "dead": 2,
+                             "blocked": 2, "login": 2}}, handle)
+        self.run_tool()
+        self.assertEqual(self.ld.patches, [])
+        self.assertEqual(self.state()["1"], {"url": self.sites.url("/401"),
+                                             "dead": 0, "blocked": 0,
+                                             "login": 1})
 
     def test_hand_tagged_dead_link_keeps_tag_and_counts(self):
         self.ld.add(1, self.sites.url("/gone"), ["dead"])
@@ -680,12 +872,41 @@ class EdgeCases(Base):
         self.assertEqual(code, 1)
         self.assertIn("bookmark 1", err)
         self.assertEqual(self.tags(2), ["b", "dead"])
-        self.assertIn("tagged=1 ", out)
+        self.assertIn("dead=+1/-0 ", out)
         self.assertEqual(self.state()["1"]["dead"], 1)  # old entry kept
         self.ld.fail_patch = set()
         code, out, _ = self.run_tool(FAILS_BEFORE_TAG="2")
         self.assertEqual(code, 0)
         self.assertEqual(self.tags(1), ["a", "dead"])
+
+    def test_failed_patch_on_login_and_blocked_changes(self):
+        # 1: login tag added; 2: blocked tag added; 3: login -> blocked swap;
+        # 4: succeeds and is the only one counted
+        self.ld.add(1, self.sites.url("/401"), ["a"])
+        self.ld.add(2, self.sites.url("/403"), ["b"])
+        self.ld.add(3, self.sites.url("/403"), ["c", "login-wall"])
+        self.ld.add(4, self.sites.url("/401"), ["d"])
+        self.ld.fail_patch = {1, 2, 3}
+        self.run_tool(FAILS_BEFORE_TAG="2")
+        before = self.state()
+        code, out, err = self.run_tool(FAILS_BEFORE_TAG="2")
+        self.assertEqual(code, 1)
+        for bid in "123":
+            self.assertIn("bookmark %s" % bid, err)
+        self.assertEqual(self.tags(4), ["d", "login-wall"])
+        self.assertTrue(out.strip().endswith(
+            "checked=4 dead=+0/-0 blocked=+0/-0 login=+1/-0 failing=0 "
+            "inconclusive=0 skipped=0"))
+        for bid in "123":
+            self.assertEqual(self.state()[bid], before[bid])  # old entry kept
+        self.assertEqual(self.state()["1"]["login"], 1)
+        self.assertEqual(self.state()["2"]["blocked"], 1)
+        self.ld.fail_patch = set()
+        code, _, _ = self.run_tool(FAILS_BEFORE_TAG="2")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tags(1), ["a", "login-wall"])
+        self.assertEqual(self.tags(2), ["b", "bot-blocked"])
+        self.assertEqual(self.tags(3), ["c", "bot-blocked"])
 
     def test_config_errors_exit_2_and_contact_nothing(self):
         self.ld.add(1, self.sites.url("/gone"), [])

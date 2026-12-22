@@ -2,16 +2,17 @@
 
 A small helper for [Linkding](https://github.com/sissbruecker/linkding) that
 checks every bookmark of one user, active and archived. It puts a tag
-(default `dead`) on the links that are gone, and a second tag (default
+(default `dead`) on the links that are gone, a second tag (default
+`login-wall`) on the links that ask for a login, and a third (default
 `bot-blocked`) on the links that answer but refuse an automated visitor.
 Every run checks everything again, so a link that works again loses its tag.
-With the tags in place, the dead and the unjudgeable bookmarks are one click
-away in Linkding.
+With the tags in place, each kind of problem bookmark is one click away in
+Linkding.
 
 One Python file, standard library only, Python 3.9 or newer. No packages to
 install.
 
-## What counts as dead, blocked or neither
+## What counts as dead, login wall, blocked or neither
 
 A link is checked with one GET request (redirects are followed, the body is
 not downloaded). The final answer decides:
@@ -22,12 +23,14 @@ not downloaded). The final answer decides:
 | HTTP 404 or 410 | dead |
 | DNS says the name does not exist (`EAI_NONAME`) | dead |
 | Connection refused | dead |
-| HTTP 401, 403 or 429 | bot-blocked |
+| HTTP 401 | login wall |
+| HTTP 403 or 429 | bot-blocked |
 | Anything else: other 4xx, every 5xx, timeouts, TLS or certificate errors, connection reset, redirect loops, a redirect to a non-http scheme, temporary DNS errors, a network that is down | inconclusive |
 
-Bot-blocked means the site answers but turns the tool away: a bot check, a
-login wall or a rate limit. The link may be fine for a human, so it is not
-called dead, but you get a tag to look at it yourself.
+Login wall means the site answers 401: it wants you to sign in. Bot-blocked
+means the site answers but turns the tool away: a bot check, a forbidden
+answer or a rate limit. In both cases the link may be fine for a human, so it
+is not called dead, but you get a tag to look at it yourself.
 
 Inconclusive is deliberate. A flaky server answers 5xx and a slow one times
 out. Those links may be fine, so the run changes nothing for them. The short
@@ -41,30 +44,40 @@ never tagged, and an existing tag is never removed.
 ## The fail-count rule
 
 A single result is not enough. For each bookmark the tool keeps the number of
-consecutive runs that came out dead and the number that came out blocked.
-`FAILS_BEFORE_TAG` (default 3) is the threshold for both tags.
+consecutive runs that came out dead, the number that came out blocked and the
+number that came out login wall. `FAILS_BEFORE_TAG` (default 3) is the
+threshold for all three tags.
 
-* alive: both counts go back to 0, and both tags are removed if carried.
-* dead: the dead count goes up by one and the blocked count goes to 0. The
-  bot-blocked tag is removed at once, because the site gave a definite answer.
-  When the dead count reaches the threshold and the bookmark does not carry
-  the dead tag yet, the dead tag is added.
-* blocked: the blocked count goes up by one. Nothing else changes until it
-  reaches the threshold. Then the bot-blocked tag is added, the dead tag is
-  removed if carried, and the dead count goes to 0.
+* alive: all three counts go back to 0, and all three tags are removed if
+  carried.
+* dead: the dead count goes up by one; the blocked and login counts go to 0.
+  The bot-blocked and login-wall tags are removed at once, because the site
+  gave a definite answer. When the dead count reaches the threshold and the
+  bookmark does not carry the dead tag yet, the dead tag is added.
+* blocked (403, 429): the blocked count goes up by one and the login count
+  goes to 0. Nothing else changes until the blocked count reaches the
+  threshold. Then the bot-blocked tag is added, the dead and login-wall tags
+  are removed if carried, and the dead count goes to 0.
+* login wall (401): the mirror image. The login count goes up by one and the
+  blocked count goes to 0. At the threshold the login-wall tag is added, the
+  dead and bot-blocked tags are removed if carried, and the dead count goes
+  to 0.
 * inconclusive: counts and tags stay exactly as they are.
 
-So a bookmark carries at most one of the two tags after a run, and a change
-of tags is sent as a single update per bookmark.
+Every result resets the other refusal count, so a link that alternates between
+401 and 403 never reaches either threshold. After a run that adds a tag, the
+bookmark carries exactly that one of the three. Any change of tags is sent as
+a single update per bookmark.
 
-If the URL of a bookmark changes, both counts start again from 0. Tag names
+If the URL of a bookmark changes, all counts start again from 0. Tag names
 are matched case-insensitively, so `Dead` counts as the dead tag. A tag set by
-hand follows the same rules, starting from counts of 0: either tag is removed
-as soon as the link answers 2xx; a dead result removes the bot-blocked tag and
-leaves the dead tag; a blocked result leaves both tags until the threshold is
-reached; an inconclusive result leaves both.
+hand follows the same rules, starting from counts of 0: any of the three tags
+is removed as soon as the link answers 2xx; a dead result removes the
+bot-blocked and login-wall tags and leaves the dead tag; a blocked or login
+wall result leaves all tags until its threshold is reached; an inconclusive
+result leaves all of them.
 
-Only these two tags are touched. All other tags of a bookmark are sent back
+Only these three tags are touched. All other tags of a bookmark are sent back
 as they were received.
 
 ## Setup
@@ -89,15 +102,17 @@ python3 linkding_deadlinks.py
 
 ### Configuration
 
-All settings are environment variables.
+All settings are environment variables. The three tag names must differ from
+each other (ignoring case), and none may be empty or contain whitespace.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LINKDING_URL` | required | Base URL of your Linkding, with or without a trailing slash. Redirects on the API are not followed, so use the final URL (for example `https://`). |
 | `LINKDING_TOKEN` | required | API token. Never printed. |
 | `DEAD_TAG` | `dead` | Tag for dead links. |
-| `BLOCKED_TAG` | `bot-blocked` | Tag for links that refuse automated visitors. Must differ from `DEAD_TAG` (ignoring case); neither tag may be empty or contain whitespace. |
-| `FAILS_BEFORE_TAG` | `3` | Consecutive dead (or blocked) runs before the tag is added. At least 1. |
+| `BLOCKED_TAG` | `bot-blocked` | Tag for links that refuse automated visitors (403, 429). |
+| `LOGIN_TAG` | `login-wall` | Tag for links that answer 401. |
+| `FAILS_BEFORE_TAG` | `3` | Consecutive dead, blocked or login-wall runs before the tag is added. At least 1. |
 | `STATE_FILE` | `~/.local/state/linkding-deadlinks/state.json` | Where the counts are kept. The directory is created. |
 | `CHECK_DELAY` | `0.5` | Seconds to wait between link checks. A finite number, 0 or more. |
 | `CHECK_TIMEOUT` | `20` | Seconds before a link check gives up (inconclusive). A finite number above 0. |
@@ -113,17 +128,18 @@ One line per tag added or removed, then one summary line:
 ```
 tagged 42: https://example.com/old-page dead (404)
 cleared 17: https://example.org/back dead (200)
-tagged 51: https://example.net/members bot-blocked (403)
-checked=380 tagged=1 cleared=1 blocked=1 unblocked=0 failing=3 inconclusive=5 skipped=2
+tagged 51: https://example.net/members login-wall (401)
+tagged 63: https://example.net/shop bot-blocked (403)
+checked=380 dead=+1/-1 blocked=+1/-0 login=+1/-0 failing=3 inconclusive=5 skipped=2
 ```
 
-`tagged` and `cleared` count the dead tag added and removed in this run;
-`blocked` and `unblocked` do the same for the bot-blocked tag. `failing` is
-the number of bookmarks that came out dead or blocked in this run and got no
-tag added (not yet at the threshold, or already tagged). `inconclusive` is the
-number of inconclusive results. `skipped` is the number of bookmarks that were
-not checked at all. With `--dry-run` the lines start with `[dry-run]` and the
-numbers show what would have happened.
+The keys are fixed, whatever the tag names are. `dead=+n/-n`, `blocked=+n/-n`
+and `login=+n/-n` count how often that tag was added and removed in this run.
+`failing` is the number of bookmarks that came out dead, blocked or login wall
+in this run and got no tag added (not yet at the threshold, or already
+tagged). `inconclusive` is the number of inconclusive results. `skipped` is
+the number of bookmarks that were not checked at all. With `--dry-run` the
+lines start with `[dry-run]` and the numbers show what would have happened.
 
 The exit code is 0 on success; 1 if Linkding could not be read, a tag update
 failed or the state file could not be written; 2 for bad configuration; and
@@ -143,7 +159,8 @@ before it is tagged.
 ## State file
 
 A small JSON file with, for each bookmark id, its URL, the count of
-consecutive dead runs and the count of consecutive blocked runs. It is written
+consecutive dead runs, the count of consecutive blocked runs and the count of
+consecutive login wall runs. It is written
 once at the end of a run, atomically. Entries of bookmarks that no longer
 exist are dropped. If the file is missing, the counts start from zero. An
 entry in an unknown or older shape counts as missing. If the file cannot be
@@ -160,6 +177,8 @@ state; tags already set stay and the next run catches up.
 
 ## Limits
 
+* Only a 401 answer counts as a login wall. A site that redirects to a login
+  page answering 200 looks alive.
 * Soft 404s (a page that says "not found" but answers 200) and parked or
   re-sold domains look alive. There is no content inspection.
 * A link that is only dead for you (a firewall, a private network) is checked

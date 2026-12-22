@@ -2,8 +2,9 @@
 """Tag dead links in a Linkding bookmark collection.
 
 One run walks every bookmark (active and archived) of the user behind the API
-token, checks each link once, and adds or removes two tags: "dead" (the link
-is gone) and "bot-blocked" (the site refuses automated visitors).
+token, checks each link once, and adds or removes three tags: "dead" (the link
+is gone), "login-wall" (the site answers 401) and "bot-blocked" (the site
+otherwise refuses automated visitors).
 See README.md for the rules. Standard library only.
 """
 
@@ -20,8 +21,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ALIVE, DEAD, BLOCKED, INCONCLUSIVE = "alive", "dead", "blocked", "inconclusive"
-BLOCKED_STATUSES = (401, 403, 429)
+# The outcome names DEAD, BLOCKED and LOGIN double as the keys of the
+# per-bookmark counts and of the tag tables.
+ALIVE, DEAD, BLOCKED, LOGIN, INCONCLUSIVE = (
+    "alive", "dead", "blocked", "login", "inconclusive")
+LOGIN_STATUSES = (401,)
+BLOCKED_STATUSES = (403, 429)
 
 DEFAULT_STATE_FILE = "~/.local/state/linkding-deadlinks/state.json"
 DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; linkding-deadlinks)"
@@ -74,7 +79,7 @@ def _ascii_url(url):
 
 
 def check_link(url, timeout, user_agent):
-    """Return (ALIVE | DEAD | BLOCKED | INCONCLUSIVE, reason)."""
+    """Return (ALIVE | DEAD | BLOCKED | LOGIN | INCONCLUSIVE, reason)."""
     try:
         request = urllib.request.Request(
             _ascii_url(url), headers={"User-Agent": user_agent}
@@ -85,6 +90,8 @@ def check_link(url, timeout, user_agent):
         exc.close()
         if exc.code in (404, 410):
             return DEAD, str(exc.code)
+        if exc.code in LOGIN_STATUSES:
+            return LOGIN, str(exc.code)
         if exc.code in BLOCKED_STATUSES:
             return BLOCKED, str(exc.code)
         return INCONCLUSIVE, str(exc.code)
@@ -201,9 +208,10 @@ def load_state(path):
         # Entries in any other shape are treated as absent.
         if (isinstance(entry, dict) and isinstance(entry.get("url"), str)
                 and all(type(entry.get(n)) is int and entry[n] >= 0
-                        for n in ("dead", "blocked"))):
+                        for n in (DEAD, BLOCKED, LOGIN))):
             state[str(key)] = {"url": entry["url"], "dead": entry["dead"],
-                               "blocked": entry["blocked"]}
+                               "blocked": entry["blocked"],
+                               "login": entry["login"]}
     return state
 
 
@@ -257,14 +265,16 @@ def read_config(env):
 
     dead_tag = tag("DEAD_TAG", "dead")
     blocked_tag = tag("BLOCKED_TAG", "bot-blocked")
-    if dead_tag.lower() == blocked_tag.lower():
-        raise ConfigError("DEAD_TAG and BLOCKED_TAG must differ")
+    login_tag = tag("LOGIN_TAG", "login-wall")
+    if len({dead_tag.lower(), blocked_tag.lower(), login_tag.lower()}) < 3:
+        raise ConfigError("DEAD_TAG, BLOCKED_TAG and LOGIN_TAG must differ")
 
     return {
         "base_url": base_url,
         "token": token,
         "dead_tag": dead_tag,
         "blocked_tag": blocked_tag,
+        "login_tag": login_tag,
         "fails": number("FAILS_BEFORE_TAG", 3, int, 1),
         "delay": number("CHECK_DELAY", 0.5, float, 0),
         "timeout": number("CHECK_TIMEOUT", 20, float, 0.001),
@@ -280,7 +290,8 @@ def read_config(env):
 def run(cfg, dry_run):
     """Returns the exit code."""
     base_url, token = cfg["base_url"], cfg["token"]
-    dead_tag, blocked_tag = cfg["dead_tag"], cfg["blocked_tag"]
+    tag_names = {DEAD: cfg["dead_tag"], BLOCKED: cfg["blocked_tag"],
+                 LOGIN: cfg["login_tag"]}
     try:
         bookmarks = list_bookmarks(base_url, token)
     except ApiError as exc:
@@ -289,8 +300,9 @@ def run(cfg, dry_run):
 
     old_state = load_state(cfg["state_file"])
     new_state = {}
-    counts = dict(checked=0, tagged=0, cleared=0, blocked=0, unblocked=0,
-                  failing=0, inconclusive=0, skipped=0)
+    counts = dict(checked=0, failing=0, inconclusive=0, skipped=0)
+    added = {kind: 0 for kind in tag_names}
+    removed = {kind: 0 for kind in tag_names}
     patch_failed = False
     prefix = "[dry-run] " if dry_run else ""
     first_check = True
@@ -306,11 +318,10 @@ def run(cfg, dry_run):
             continue
 
         tags = list(bookmark.get("tag_names") or [])
-        has_dead = any(t.lower() == dead_tag.lower() for t in tags)
-        has_blocked = any(t.lower() == blocked_tag.lower() for t in tags)
+        carried = {kind: any(t.lower() == name.lower() for t in tags)
+                   for kind, name in tag_names.items()}
         same_url = bool(previous) and previous["url"] == url
-        dead_n = previous["dead"] if same_url else 0
-        blocked_n = previous["blocked"] if same_url else 0
+        n = {kind: previous[kind] if same_url else 0 for kind in tag_names}
 
         if not first_check and cfg["delay"] > 0:
             time.sleep(cfg["delay"])
@@ -318,34 +329,32 @@ def run(cfg, dry_run):
         outcome, reason = check_link(url, cfg["timeout"], cfg["user_agent"])
         counts["checked"] += 1
 
-        # Planned tag changes: (kind, tag name); kind is a summary counter.
+        # Planned tag changes: kinds to add and to remove.
         add, remove = [], []
         if outcome == ALIVE:
-            dead_n = blocked_n = 0
-            if has_dead:
-                remove.append(("cleared", dead_tag))
-            if has_blocked:
-                remove.append(("unblocked", blocked_tag))
+            n = dict.fromkeys(n, 0)
+            remove = [k for k in tag_names if carried[k]]
         elif outcome == DEAD:
-            dead_n += 1
-            blocked_n = 0
-            if has_blocked:
-                remove.append(("unblocked", blocked_tag))
-            if dead_n >= cfg["fails"] and not has_dead:
-                add.append(("tagged", dead_tag))
-        elif outcome == BLOCKED:
-            blocked_n += 1
-            if blocked_n >= cfg["fails"]:
-                dead_n = 0
-                if has_dead:
-                    remove.append(("cleared", dead_tag))
-                if not has_blocked:
-                    add.append(("blocked", blocked_tag))
+            n[DEAD] += 1
+            n[BLOCKED] = n[LOGIN] = 0
+            remove = [k for k in (BLOCKED, LOGIN) if carried[k]]
+            if n[DEAD] >= cfg["fails"] and not carried[DEAD]:
+                add.append(DEAD)
+        elif outcome in (BLOCKED, LOGIN):
+            other = LOGIN if outcome == BLOCKED else BLOCKED
+            n[outcome] += 1
+            n[other] = 0
+            if n[outcome] >= cfg["fails"]:
+                n[DEAD] = 0
+                remove = [k for k in tag_names
+                          if k != outcome and carried[k]]
+                if not carried[outcome]:
+                    add.append(outcome)
 
         if add or remove:
-            gone = {name.lower() for _, name in remove}
+            gone = {tag_names[k].lower() for k in remove}
             new_tags = [t for t in tags if t.lower() not in gone]
-            new_tags += [name for _, name in add]
+            new_tags += [tag_names[k] for k in add]
             if not dry_run:
                 try:
                     set_tags(base_url, token, bookmark["id"], new_tags)
@@ -358,14 +367,15 @@ def run(cfg, dry_run):
                     continue
         if outcome == INCONCLUSIVE:
             counts["inconclusive"] += 1
-        elif outcome in (DEAD, BLOCKED) and not add:
+        elif outcome in (DEAD, BLOCKED, LOGIN) and not add:
             counts["failing"] += 1
-        for kind, name in remove + add:
-            counts[kind] += 1
+        for kind in remove + add:
+            adding = kind in add
+            (added if adding else removed)[kind] += 1
             print("%s%s %s: %s %s (%s)" % (
-                prefix, "tagged" if (kind, name) in add else "cleared",
-                key, url, name, reason))
-        new_state[key] = {"url": url, "dead": dead_n, "blocked": blocked_n}
+                prefix, "tagged" if adding else "cleared",
+                key, url, tag_names[kind], reason))
+        new_state[key] = dict(n, url=url)
 
     if not dry_run:
         try:
@@ -374,10 +384,11 @@ def run(cfg, dry_run):
             print("error: cannot write state file: %s" % exc, file=sys.stderr)
             patch_failed = True
 
-    print("checked=%(checked)d tagged=%(tagged)d cleared=%(cleared)d "
-          "blocked=%(blocked)d unblocked=%(unblocked)d "
-          "failing=%(failing)d inconclusive=%(inconclusive)d "
-          "skipped=%(skipped)d" % counts)
+    print("checked=%d dead=+%d/-%d blocked=+%d/-%d login=+%d/-%d "
+          "failing=%d inconclusive=%d skipped=%d" % (
+              counts["checked"], added[DEAD], removed[DEAD],
+              added[BLOCKED], removed[BLOCKED], added[LOGIN], removed[LOGIN],
+              counts["failing"], counts["inconclusive"], counts["skipped"]))
     return 1 if patch_failed else 0
 
 
